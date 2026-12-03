@@ -7,6 +7,7 @@ from datetime import datetime
 
 import config as cfg
 import db
+import payments
 import roles
 from . import model, service, stats, store
 from . import settings as S
@@ -15,7 +16,7 @@ from .oddsapi import client as odds
 log = logging.getLogger(__name__)
 _up = {"ts": 0.0, "items": []}
 _lock = asyncio.Lock()
-FOOTER = "<i>Information only — not betting advice. 18+ | Bet responsibly.</i>"
+FOOTER = "Information only — not betting advice. 18+ | Bet responsibly."
 
 
 def _d(ts) -> str:
@@ -58,47 +59,111 @@ async def today_text(user_id) -> str:
     rows = await db.fetchall("SELECT * FROM slips WHERE status IN ('open','won','lost') AND published_at>=? "
                              "ORDER BY published_at DESC", (db.now() - 24 * 3600,))
     vip, shown, hidden = await is_vip(user_id), [], 0
-    tag = {"open": "⏳ Pending", "won": "✅ Won", "lost": "❌ Lost"}
+    tag = {"open": "⏳ pending", "won": "✅ won", "lost": "❌ lost"}
     for s in rows:
         aud = (s["audience"] or "").split(",")
         if "free" in aud or "all" in aud or vip:
             cap = s["caption"] or service.caption(s, await store.get_legs(s["id"]))
-            # Make the status pop out
-            shown.append(f"<b>{cap}</b>\n└ <i>Status: {tag[s['status']]}</i>")
+            shown.append(f"{cap}\nStatus: {tag[s['status']]}")
         else:
             hidden += 1
-            
     out = ["\n\n".join(shown)] if shown else []
     if hidden:
-        out.append(f"🔒 <b>{hidden} VIP tip(s)</b> published in the last 24h — /subscribe to unlock them.")
+        out.append(f"🔒 {hidden} VIP tip(s) published in the last 24h — /subscribe to unlock them.")
     if not out:
         times = " and ".join(S.PICK_TIMES)
-        return f"No tips published in the last 24 hours. We normally publish around <b>{times}</b> (EAT). Try /fixtures to see what's on."
+        return f"No tips published in the last 24 hours. We normally publish around {times} (EAT). Try /fixtures to see what's on."
     return "\n\n".join(out)
 
 
-# ---------------- /results ----------------
-async def results_text(limit=10) -> str:
-    rec = await store.record(30)
-    if rec["n"]:
-        head = (f"📈 <b>Last 30 days:</b> {rec['won']}W–{rec['lost']}L (<b>{rec['rate']:.0f}%</b>) · "
-                f"<b>{rec['units']:+.1f} units</b> at flat stakes")
-    else:
-        head = "No settled tips yet — every result will appear here."
-        
-    rows = await db.fetchall("SELECT * FROM slips WHERE status IN ('won','lost') ORDER BY settled_at DESC LIMIT ?", (limit,))
-    lines = [head, ""]
+# ---------------- /results, /wins, /tip ----------------
+async def _result_lines(rows) -> list[str]:
+    lines = []
     for s in rows:
         legs = await store.get_legs(s["id"])
         if not legs:
             continue
-        more = f" <i>+{len(legs) - 1} more</i>" if len(legs) > 1 else ""
+        more = f" +{len(legs) - 1} more" if len(legs) > 1 else ""
         odds_ = s["result_odds"] if s["status"] == "won" and s["result_odds"] else s["total_odds"]
-        # Use code block for odds to make them stand out
-        lines.append(f"{'✅' if s['status'] == 'won' else '❌'} <code>{s['ref']}</code> · {_d(s['settled_at'])} · "
-                     f"{legs[0]['home']} v {legs[0]['away']}: <b>{model.pick_text(legs[0])}</b>{more} @ <code>{odds_:.2f}</code>")
-    lines.append(f"\n<i>Every published tip is tracked — wins and losses.</i>\n{FOOTER}")
+        lines.append(f"{'✅' if s['status'] == 'won' else '❌'} {s['ref']} · {_d(s['settled_at'])} · "
+                     f"{legs[0]['home']} v {legs[0]['away']}: {model.pick_text(legs[0])}{more} @ {odds_:.2f}")
+    return lines
+
+
+async def results_text(limit=10) -> str:
+    rec = await store.record(30)
+    head = (f"📈 Last 30 days: {store.record_text(rec)}"
+            if rec["n"] else "No settled tips yet — every result will appear here.")
+    rows = await db.fetchall("SELECT * FROM slips WHERE status IN ('won','lost') ORDER BY settled_at DESC LIMIT ?", (limit,))
+    lines = [head, ""] + await _result_lines(rows)
+    lines.append("\nEvery published tip is tracked — wins and losses. Look one up with /tip <ref>. " + FOOTER)
     return "\n".join(lines)
+
+
+async def wins_text(limit=10) -> str:
+    rows = await db.fetchall("SELECT * FROM slips WHERE status='won' ORDER BY settled_at DESC LIMIT ?", (limit,))
+    if not rows:
+        return "No winning tips recorded yet. Every result, win or loss, is posted as it settles — see /results."
+    rec = await store.record(30)
+    lines = [f"🏆 Our latest winning tips", ""] + await _result_lines(rows)
+    if rec["n"]:
+        lines += ["", f"📈 Last 30 days: {store.record_text(rec)}"]
+    lines.append("\nWins are always shown next to losses in /results. " + FOOTER)
+    return "\n".join(lines)
+
+
+async def tip_text(user_id, token) -> str:
+    """Public lookup by reference number. Unpublished drafts are never revealed."""
+    try:
+        ref = int(token)
+    except (TypeError, ValueError):
+        return "Usage: /tip <ref>   — the 6-digit reference printed on every tip."
+    slip = await db.fetchone("SELECT * FROM slips WHERE ref=?", (ref,))
+    if not slip or slip["status"] in ("draft", "skipped"):
+        return "No published tip with that reference."
+    settled = slip["status"] in ("won", "lost", "void")
+    aud = (slip["audience"] or "").split(",")
+    if not (settled or "free" in aud or "all" in aud or await is_vip(user_id)):
+        return (f"🔒 Tip {ref} is a VIP tip that hasn't finished yet. See /plans to join — "
+                "results are public once a tip settles.")
+    tag = {"open": "⏳ pending", "won": "✅ won", "lost": "❌ lost", "void": "➖ void"}[slip["status"]]
+    odds_ = slip["result_odds"] if slip["status"] == "won" and slip["result_odds"] else slip["total_odds"]
+    lines = [f"🎯 Tip {ref} · {service.label(slip)} · {tag} · odds {odds_:.2f}"]
+    for l in await store.get_legs(slip["id"]):
+        lines.append(f"• {l['home']} v {l['away']}: {model.pick_text(l)} @ {l['odds']:.2f} — {l['status']}"
+                     + (f" ({l['score']})" if l["score"] else ""))
+    if slip["published_at"]:
+        lines.append(f"Published {_d(slip['published_at'])}")
+    lines.append(FOOTER)
+    return "\n".join(lines)
+
+
+# ---------------- /plans, /channels ----------------
+async def plans_text() -> str:
+    plans = await db.list_plans()
+    if not plans:
+        return "No plans are available right now."
+    methods = payments.enabled()
+    stars = any(m.CODE == "stars" for m in methods)
+    lines = ["💎 Plans", ""]
+    for p in plans:
+        lines.append(f"• {p['name']} — {p['days']} days — KES {p['price_kes']}"
+                     + (f" or {p['price_stars']}⭐" if stars and p["price_stars"] else ""))
+    lines += ["", "Members get the private VIP channel, VIP tips in /today, and "
+                  f"{S.PREVIEW_PER_DAY} match previews a day (/preview)."]
+    if cfg.VIPPLUS_CHANNEL:
+        lines.append("VIP+ adds the VIP+ channel.")
+    lines += ["Renewing adds time on top of what you have left.",
+              "Pay with: " + (", ".join(m.LABEL for m in methods) or "(payments are being set up)"),
+              "", "Ready? Send /subscribe.  Check your plan with /status."]
+    return "\n".join(lines)
+
+
+def channels_text() -> str:
+    links = [x.strip() for x in S.CHANNEL_LINKS.split("|") if x.strip()]
+    if links:
+        return "📣 Our channels\n" + "\n".join(links)
+    return f"Ask {S.SUPPORT_CONTACT or 'an admin'} for our channel links."
 
 
 # ---------------- /fixtures ----------------
@@ -132,23 +197,17 @@ async def fixtures_text(query="") -> str:
         items = [i for i in items if q in i["key"].lower() or q in i["league"].lower()
                  or q in stats.norm(i["home"]) or q in stats.norm(i["away"])]
     if not items:
-        return f"No matches found in the next {S.HORIZON_HOURS}h" + (f" for '<b>{query}</b>'." if q else ".")
-        
-    lines = [f"📅 <b>Upcoming matches (EAT)</b>" + (f" — <i>{query}</i>" if q else "")]
-    day = None
-    
+        return "No matches found in the next %dh%s." % (S.HORIZON_HOURS, f" for '{query}'" if q else "")
+    lines, day = [f"📅 Upcoming matches (EAT)" + (f" — {query}" if q else "")], None
     for i in items[:25]:
         dt = datetime.fromtimestamp(i["ts"], cfg.TZ)
         if dt.date() != day:
             day = dt.date()
-            lines.append(f"\n🗓 <b>{dt.strftime('%a %d %b')}</b>")
-        # Use <code> for the time so it aligns nicely
-        lines.append(f"<code>{dt.strftime('%H:%M')}</code> · {i['home']} v {i['away']} · <i>{i['league']}</i>")
-        
+            lines.append(f"\n{dt.strftime('%a %d %b')}")
+        lines.append(f"{dt.strftime('%H:%M')} · {i['home']} v {i['away']} · {i['league']}")
     if len(items) > 25:
-        lines.append(f"\n…and <b>{len(items) - 25} more</b>. Narrow it down, e.g. <code>/fixtures epl</code>")
-        
-    lines.append("\n💡 <i>Want detail on a match? VIP members can use</i> <code>/preview &lt;team&gt;</code>.")
+        lines.append(f"\n…and {len(items) - 25} more. Narrow it down, e.g. /fixtures epl")
+    lines.append("\nWant the detail on a match? VIP members can use /preview <team>.")
     return "\n".join(lines)
 
 
@@ -167,26 +226,26 @@ def _match_team(items, query):
 async def preview_text(user_id, query) -> str:
     if not stats.client.enabled():
         return "Match previews aren't switched on yet."
-    if not await is_vip(user_id):
-        return "🔒 <b>VIP Only</b>\nMatch previews (form, injuries, head-to-head, table) are for VIP members. See /subscribe."
     if not query.strip():
-        return "Usage: <code>/preview &lt;team&gt;</code>   e.g. <code>/preview Arsenal</code>"
-    if not roles.is_admin(user_id) and await used(user_id, "preview") >= S.PREVIEW_PER_DAY:
-        return f"You've used today's <b>{S.PREVIEW_PER_DAY}</b> previews. They reset at midnight (EAT)."
-        
+        return "Usage: /preview <team>   e.g. /preview Arsenal"
+    if not roles.is_admin(user_id):
+        vip = await is_vip(user_id)
+        limit = S.PREVIEW_PER_DAY if vip else S.FREE_PREVIEWS_PER_DAY
+        if limit <= 0:
+            return "🔒 Match previews (form, injuries, head-to-head, table) are for VIP members. See /plans."
+        if await used(user_id, "preview") >= limit:
+            return (f"You've used today's {limit} previews. They reset at midnight (EAT)." if vip else
+                    f"You've used today's free preview. VIP members get {S.PREVIEW_PER_DAY} a day — see /plans.")
     it = _match_team(await upcoming(), query)
     if not it:
-        return f"No upcoming match found for '<b>{query}</b>' in the next {S.HORIZON_HOURS}h in our leagues. Try /fixtures."
-        
+        return f"No upcoming match found for '{query}' in the next {S.HORIZON_HOURS}h in our leagues. Try /fixtures."
     try:
         info = await stats.match_info(it["home"], it["away"], it["ts"], reserve=S.STATS_RESERVE)
     except stats.StatsError as e:
         log.warning("preview failed: %s", e)
-        return "⚠️ Football data is unavailable right now. Please try again later."
-        
+        return "Football data is unavailable right now. Please try again later."
     if not info:
         return "I couldn't find that fixture in the football data yet. Try again closer to kickoff."
-        
     await bump(user_id, "preview")
     return stats.format_info(info) + "\n\n" + FOOTER
 
@@ -208,52 +267,34 @@ async def table_text(query) -> str:
         return "League tables aren't switched on yet."
     lid = resolve_league(query) if query.strip() else None
     if not lid:
-        return f"Usage: <code>/table &lt;league&gt;</code>\nTry: <i>{stats.TABLE_HELP}</i>"
-        
+        return f"Usage: /table <league>\nTry: {stats.TABLE_HELP}"
     try:
         t = await stats.standings(lid, stats.season_for(time.time()), reserve=S.STATS_RESERVE)
     except stats.StatsError as e:
         log.warning("table failed: %s", e)
-        return "⚠️ Football data is unavailable right now. Please try again later."
-        
+        return "Football data is unavailable right now. Please try again later."
     if not t["rows"]:
         return "No table available for that competition right now."
-        
-    # Use <pre> block so the columns align perfectly on Telegram
-    lines = [f"🏆 <b>{t['name']}</b>\n"]
-    lines.append("<pre>")
-    lines.append(f"{'Pos':<4} {'Team':<18} {'P':<3} {'GD':<4} {'Pts':<4}")
-    lines.append("-" * 36)
-    
+    lines = [f"🏆 {t['name']} — table"]
     for r in t["rows"][:20]:
         a = r.get("all") or {}
-        team_name = r['team']['name']
-        # Truncate long team names so they don't break the alignment
-        if len(team_name) > 16:
-            team_name = team_name[:14] + ".."
-            
-        gd = f"{r.get('goalsDiff', 0):+d}" if r.get('goalsDiff') is not None else "0"
-        pts = r['points']
-        
-        lines.append(f"{r['rank']:>2}.  {team_name:<16} {a.get('played', '?'):>2} {gd:>3}  {pts:>3}")
-        
-    lines.append("</pre>")
+        lines.append(f"{r['rank']:>2}. {r['team']['name']} — {r['points']} pts (P{a.get('played', '?')}, GD {r.get('goalsDiff', 0):+d})")
     return "\n".join(lines)
 
 
 # ---------------- static pages ----------------
 def about_text() -> str:
-    return (f"ℹ️ <b>About {cfg.BRAND_NAME}</b>\n\n"
+    return (f"ℹ️ About {cfg.BRAND_NAME}\n\n"
             "• We compare bookmaker prices across Europe and check form and team news before we publish.\n"
             "• Every tip carries a reference number, and every result — wins and losses — is posted and tracked "
             "(/results, /record).\n"
-            "• <b>Take at odds</b> show the lowest price that is still worth it. If your bookmaker pays less, skip it.\n"
-            "• <i>No tip is guaranteed. Stake the same small amount each time and never chase losses.</i>\n\n"
-            "<b>18+ only.</b> If betting stops being fun, take a break and talk to someone you trust.")
+            "• 'Take at' odds show the lowest price that is still worth it. If your bookmaker pays less, skip it.\n"
+            "• No tip is guaranteed. Stake the same small amount each time and never chase losses.\n\n"
+            "18+ only. If betting stops being fun, take a break and talk to someone you trust.")
 
 
 def support_text() -> str:
     who = S.SUPPORT_CONTACT or "an admin in our channel"
-    return (f"🛟 <b>Need help with payments or access?</b>\n\n"
-            f"Contact {who}.\n"
-            "Please include your Telegram ID (send <code>/myid</code>) and, for payments, your M-Pesa code.")
+    return (f"🛟 Need help with payments or access? Contact {who}.\n"
+            "Please include your Telegram ID (send /myid) and, for payments, your M-Pesa code.")
+

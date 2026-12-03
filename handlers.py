@@ -4,7 +4,7 @@ import logging
 import time
 from functools import wraps
 
-from telegram import (BotCommand, BotCommandScopeChat, InlineKeyboardButton as Btn,
+from telegram import (BotCommand, BotCommandScopeAllPrivateChats, BotCommandScopeChat, InlineKeyboardButton as Btn,
                       InlineKeyboardMarkup as Kb, Update)
 from telegram.constants import ParseMode
 from telegram.error import TelegramError
@@ -15,6 +15,7 @@ import broadcast
 import config as cfg
 import db
 import payments
+import registry
 import roles
 import subscriptions as subs
 from tips import store as tips_store
@@ -33,7 +34,9 @@ def _guard(check):
             if not u or not check(u.id):
                 if update.callback_query:
                     await update.callback_query.answer("Not allowed", show_alert=True)
-                return  # silently ignore: users never learn which admin commands exist
+                elif update.effective_message:  # answer like an unknown command: no silence, and no hint that it exists
+                    await update.effective_message.reply_text(registry.UNKNOWN_COMMAND)
+                return
             return await fn(update, context)
         return wrapper
     return deco
@@ -48,27 +51,14 @@ def esc(s) -> str:
 
 
 # ---------------- user flow ----------------
-PUBLIC_CMDS = [BotCommand("start", "Start"), BotCommand("subscribe", "Get VIP access"),
-               BotCommand("status", "My subscription"), BotCommand("help", "Help")]
-ADMIN_CMDS = PUBLIC_CMDS + [BotCommand("admin", "Admin panel"), BotCommand("stats", "Business stats"),
-                            BotCommand("pending", "Payments to review"), BotCommand("grant", "Grant plan: id plan")]
-OWNER_CMDS = ADMIN_CMDS + [BotCommand("revoke", "Revoke access: id"), BotCommand("setprice", "Set price: plan kes [stars]"),
-                           BotCommand("addadmin", "Add admin: id"), BotCommand("removeadmin", "Remove admin: id"),
-                           BotCommand("admins", "List admins"), BotCommand("register_c2b", "Register till URLs")]
-
-USER_HELP = ("/subscribe – get VIP access\n/status – your subscription\n"
-             "/myid – your Telegram ID\n/cancel – cancel current action")
-ADMIN_HELP = ("\n\n🛡️ Admin\nSend me any text/photo/video -> pick the audience and I publish it.\n"
-              "/admin – control panel\n/stats – subscribers & revenue\n/pending – payments awaiting review\n"
-              "/grant <id> <plan> – give someone a plan")
-OWNER_HELP = ("\n\n👑 Owner\n/revoke <id> – remove all access\n/setprice <plan> <kes> [stars]\n"
-              "/addadmin <id>  /removeadmin <id>  /admins\n/register_c2b – register till URLs with Daraja")
+def bot_commands(role):
+    """The "/" menu for a role, generated from registry.py."""
+    return [BotCommand(name, desc) for name, desc in registry.menu_for(role)]
 
 
 async def apply_menu(bot, uid):
-    cmds = OWNER_CMDS if roles.is_owner(uid) else ADMIN_CMDS if roles.is_admin(uid) else PUBLIC_CMDS
     try:
-        await bot.set_my_commands(cmds, scope=BotCommandScopeChat(uid))
+        await bot.set_my_commands(bot_commands(roles.role(uid)), scope=BotCommandScopeChat(uid))
     except TelegramError as e:
         log.warning("Could not set menu for %s (they must /start the bot first): %s", uid, e)
 
@@ -93,16 +83,15 @@ async def cmd_start(update, context):
         return
     await update.message.reply_text(
         f"👋 Welcome to <b>{esc(cfg.BRAND_NAME)}</b>!\n\n"
-        "Free tips are posted in our channels. For premium tips, tap /subscribe.\n"
-        "Check your plan with /status.\n\n"
+        "Free tips are posted in our channels. For premium tips, tap /subscribe.\n\n"
+        f"Try: {esc(registry.welcome_commands())}\n"
+        "Everything I can do: /help\n\n"
         "<i>18+ only. Betting involves risk — never stake more than you can afford to lose.</i>",
         parse_mode=ParseMode.HTML)
 
 
 async def cmd_help(update, context):
-    uid = update.effective_user.id
-    text = USER_HELP + (ADMIN_HELP if roles.is_admin(uid) else "") + (OWNER_HELP if roles.is_owner(uid) else "")
-    await update.message.reply_text(text)
+    await update.message.reply_text(registry.help_text(roles.role(update.effective_user.id)))
 
 
 async def cmd_myid(update, context):
@@ -113,6 +102,7 @@ async def cmd_myid(update, context):
 async def cmd_cancel(update, context):
     context.user_data.pop("await", None)
     context.user_data.pop("post", None)
+    context.user_data.pop("post_meta", None)
     await update.message.reply_text("Cancelled.")
 
 
@@ -439,7 +429,11 @@ async def on_error(update, context):
 
 
 async def setup_commands(app):
-    await app.bot.set_my_commands(PUBLIC_CMDS)
+    user_menu = bot_commands(registry.USER)
+    # Set the member menu for BOTH the default scope and all private chats, so a menu set earlier (by BotFather or an
+    # older version) can never hide commands from members.
+    await app.bot.set_my_commands(user_menu)
+    await app.bot.set_my_commands(user_menu, scope=BotCommandScopeAllPrivateChats())
     for uid in roles.all_ids():
         await apply_menu(app.bot, uid)
 
@@ -447,7 +441,7 @@ async def setup_commands(app):
 def register(app):
     app.add_error_handler(on_error)
     for name, fn in [("start", cmd_start), ("help", cmd_help), ("myid", cmd_myid), ("cancel", cmd_cancel),
-                     ("subscribe", cmd_subscribe), ("plans", cmd_subscribe), ("status", cmd_status),
+                     ("subscribe", cmd_subscribe), ("status", cmd_status),
                      ("stats", cmd_stats), ("pending", cmd_pending), ("grant", cmd_grant),
                      ("revoke", cmd_revoke), ("setprice", cmd_setprice), ("register_c2b", cmd_register_c2b),
                      ("admin", cmd_admin), ("admins", cmd_admins), ("addadmin", cmd_addadmin),
@@ -468,3 +462,4 @@ def register(app):
 
     app.add_handler(MessageHandler(
         filters.ChatType.PRIVATE & ~filters.COMMAND & ~filters.SUCCESSFUL_PAYMENT, on_private_message))
+

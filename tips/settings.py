@@ -49,9 +49,14 @@ SCAN_REUSE_HOURS = int(os.getenv("SCAN_REUSE_HOURS", "0"))
 API_FOOTBALL_KEY = os.getenv("API_FOOTBALL_KEY", "").strip()
 STATS_RESERVE = int(os.getenv("STATS_RESERVE", "25"))      # requests always kept for admin drafts (subscriber lookups stop above this)
 PREVIEW_PER_DAY = int(os.getenv("PREVIEW_PER_DAY", "5"))   # /preview lookups per VIP member per day
+FREE_PREVIEWS_PER_DAY = int(os.getenv("FREE_PREVIEWS_PER_DAY", "1"))  # a taste for non-members (0 = VIP only)
+CHANNEL_LINKS = os.getenv("CHANNEL_LINKS", "").strip()     # shown by /channels, separated by |
 SUPPORT_CONTACT = os.getenv("SUPPORT_CONTACT", "").strip() # shown by /support, e.g. @YourSupportHandle
+# Public record: show win-rate/units only once at least this many tips have settled (1 win is not a track record)
+MIN_RECORD_TIPS = int(os.getenv("MIN_RECORD_TIPS", "10"))
 AUTO_PUBLISH = _bool("AUTO_PUBLISH", False)            # False = admin taps Publish on every slip
 AUTO_RECOVERY = _bool("AUTO_RECOVERY", True)
 SETTLE_EVERY_MIN = int(os.getenv("SETTLE_EVERY_MIN", "60"))
 SETTLE_DELAY_MIN = int(os.getenv("SETTLE_DELAY_MIN", "150"))  # start checking scores this long after kickoff
 MIN_CREDITS = int(os.getenv("MIN_CREDITS", "25"))      # stop calling the API below this many credits
+

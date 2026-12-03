@@ -4,6 +4,7 @@ from datetime import datetime
 
 import config as cfg
 import db
+from . import settings as S
 
 TABLES = [
     """CREATE TABLE IF NOT EXISTS slips(
@@ -20,6 +21,9 @@ TABLES = [
     """CREATE TABLE IF NOT EXISTS slip_posts(
         id INTEGER PRIMARY KEY AUTOINCREMENT, slip_id INTEGER, chat_id INTEGER, message_id INTEGER,
         audience TEXT, posted_at INTEGER)""",
+    # cached football-data responses (saves the 100 requests/day) and per-user daily usage counters
+    "CREATE TABLE IF NOT EXISTS stats_cache(key TEXT PRIMARY KEY, value TEXT, ts INTEGER)",
+    "CREATE TABLE IF NOT EXISTS usage(user_id INTEGER, day TEXT, kind TEXT, n INTEGER DEFAULT 0, PRIMARY KEY(user_id, day, kind))",
     # tips an admin posted by hand (text/photo/video...) through the bot
     """CREATE TABLE IF NOT EXISTS posts(
         id INTEGER PRIMARY KEY AUTOINCREMENT, ref INTEGER, admin_id INTEGER, audience TEXT, kind TEXT,
@@ -135,6 +139,16 @@ async def recovery_today(tier) -> bool:
     start = datetime.now(cfg.TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     return bool(await db.scalar("SELECT COUNT(*) FROM slips WHERE kind='recovery' AND tier=? AND created_at>=?",
                                 (tier, int(start))))
+
+
+def record_text(r) -> str:
+    """'3W-1L (75%) · +1.2 units' once there are enough settled tips; just the counts before that."""
+    if not r["n"]:
+        return "no settled tips yet"
+    base = f"{r['won']}W–{r['lost']}L"
+    if r["n"] < S.MIN_RECORD_TIPS:
+        return f"{base} (early days — percentages appear after {S.MIN_RECORD_TIPS} settled tips)"
+    return f"{base} ({r['rate']:.0f}%) · {r['units']:+.1f} units at flat stakes"
 
 
 async def record(days=30, tier=None) -> dict:
